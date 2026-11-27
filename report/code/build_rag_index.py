@@ -100,7 +100,7 @@ def main():
     parser.add_argument(
         "--persist-dir",
         type=Path,
-        default=report_dir / "training_data" / "chroma_math",
+        default=report_dir / "chroma_db",
     )
     parser.add_argument("--limit-files", type=int, default=None)
     parser.add_argument(

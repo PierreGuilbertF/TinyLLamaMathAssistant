@@ -6,3 +6,6 @@ __pycache__/
 **/OpenAI-Key.txt
 *.pdf
 *.zip
+report/chroma_db/
+report/training_data/chroma_math/
+**/checkpoints/

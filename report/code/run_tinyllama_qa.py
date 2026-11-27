@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Run TinyLlama on a Q&A JSON dataset and save answers in order.
+
+Supports the base Hugging Face model or a LoRA adapter from fine-tuning.
 """
+
+from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
 
 import torch
+from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 MODEL_ID = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
@@ -19,6 +24,26 @@ def pick_device():
     if torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
+
+
+def load_model(mode: str, adapter_path: Path, device: torch.device):
+    """Load base TinyLlama, optionally with a LoRA adapter on top."""
+    tokenizer_src = adapter_path if mode == "finetuned" else MODEL_ID
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_src)
+    model = AutoModelForCausalLM.from_pretrained(MODEL_ID)
+    if mode == "finetuned":
+        if not (adapter_path / "adapter_config.json").exists():
+            raise FileNotFoundError(
+                f"No LoRA adapter found at {adapter_path}. "
+                "Run finetune_tinyllama.py first, or pass --adapter."
+            )
+        model = PeftModel.from_pretrained(model, adapter_path)
+        print(f"Loaded LoRA adapter from {adapter_path}")
+    else:
+        print(f"Loaded base model {MODEL_ID}")
+    model = model.to(device)
+    model.generation_config.max_length = None
+    return model, tokenizer
 
 
 def chat(model, tokenizer, prompt, system_prompt="", max_new_tokens=256):
@@ -44,7 +69,20 @@ def chat(model, tokenizer, prompt, system_prompt="", max_new_tokens=256):
 
 def main():
     report_dir = Path(__file__).resolve().parents[1]
+    default_adapter = report_dir / "training_data" / "finetuned-tinyllama-math"
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--model",
+        choices=("base", "finetuned"),
+        default="base",
+        help="Use the original TinyLlama (base) or the LoRA fine-tune (finetuned)",
+    )
+    parser.add_argument(
+        "--adapter",
+        type=Path,
+        default=default_adapter,
+        help="Path to the LoRA adapter directory (used when --model finetuned)",
+    )
     parser.add_argument(
         "--input",
         type=Path,
@@ -54,7 +92,7 @@ def main():
     parser.add_argument(
         "--output",
         type=Path,
-        default=report_dir / "training_data" / "math_qa_tinyllama_answers.json",
+        default=None,
         help="Where to write the ordered answers JSON",
     )
     parser.add_argument(
@@ -72,6 +110,12 @@ def main():
     parser.add_argument("--max-new-tokens", type=int, default=256)
     args = parser.parse_args()
 
+    if args.output is None:
+        suffix = "finetuned" if args.model == "finetuned" else "base"
+        args.output = (
+            report_dir / "training_data" / f"math_qa_tinyllama_{suffix}_answers.json"
+        )
+
     with args.input.open() as f:
         data = json.load(f)
     if args.limit is not None:
@@ -82,9 +126,7 @@ def main():
 
     device = pick_device()
     print(f"Using device: {device}")
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
-    model = AutoModelForCausalLM.from_pretrained(MODEL_ID).to(device)
-    model.generation_config.max_length = None
+    model, tokenizer = load_model(args.model, args.adapter, device)
 
     def save_results(results):
         args.output.parent.mkdir(parents=True, exist_ok=True)
