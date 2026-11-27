@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -29,6 +30,14 @@ def pick_device(name: str) -> torch.device:
     return torch.device(name)
 
 
+def load_qa_rows(path: Path, limit: int | None = None) -> list[dict]:
+    with path.open() as f:
+        rows = json.load(f)
+    if limit is not None:
+        rows = rows[:limit]
+    return [{"question": r["question"], "answer": r["answer"]} for r in rows]
+
+
 def main():
     report_dir = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -38,27 +47,32 @@ def main():
         default=report_dir / "training_data" / "math_qa_sft_big_dataset.json",
     )
     parser.add_argument(
+        "--eval-input",
+        type=Path,
+        default=report_dir / "training_data" / "math_qa_sft.json",
+        help="Validation JSON dataset (same {question, answer} format).",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=report_dir / "training_data" / "finetuned-tinyllama-math",
     )
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--eval-limit", type=int, default=None)
     parser.add_argument("--epochs", type=int, default=3)
-    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--max-length", type=int, default=512)
-    parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--grad-accum", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
     args = parser.parse_args()
 
     device = pick_device(args.device)
     print(f"Device: {device}")
 
-    with args.input.open() as f:
-        rows = json.load(f)
-    if args.limit is not None:
-        rows = rows[: args.limit]
-    print(f"Training on {len(rows)} examples from {args.input}")
+    train_rows = load_qa_rows(args.input, args.limit)
+    eval_rows = load_qa_rows(args.eval_input, args.eval_limit)
+    print(f"Training on {len(train_rows)} examples from {args.input}")
+    print(f"Validating on {len(eval_rows)} examples from {args.eval_input}")
 
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
     if tokenizer.pad_token is None:
@@ -70,9 +84,9 @@ def main():
         model,
         LoraConfig(
             task_type=TaskType.CAUSAL_LM,
-            r=8,
-            lora_alpha=16,
-            lora_dropout=0.05,
+            r=4,
+            lora_alpha=8,
+            lora_dropout=0.1,
             target_modules=["q_proj", "v_proj"],
         ),
     )
@@ -90,31 +104,68 @@ def main():
         ]
         return enc
 
-    ds = Dataset.from_list(
-        [{"question": r["question"], "answer": r["answer"]} for r in rows]
-    ).map(preprocess, remove_columns=["question", "answer"])
-    ds.set_format(type="torch")
+    train_ds = Dataset.from_list(train_rows).map(
+        preprocess, remove_columns=["question", "answer"]
+    )
+    eval_ds = Dataset.from_list(eval_rows).map(
+        preprocess, remove_columns=["question", "answer"]
+    )
+    train_ds.set_format(type="torch")
+    eval_ds.set_format(type="torch")
+
+    steps_per_epoch = max(1, math.ceil(len(train_ds) / args.batch_size))
+    eval_steps = max(1, steps_per_epoch // 8)
+    print(
+        f"Steps/epoch: {steps_per_epoch}; "
+        f"eval every {eval_steps} steps (~1/8 epoch)"
+    )
 
     args.output.mkdir(parents=True, exist_ok=True)
     train_args = TrainingArguments(
         output_dir=str(args.output / "checkpoints"),
         per_device_train_batch_size=args.batch_size,
-        gradient_accumulation_steps=args.grad_accum,
+        per_device_eval_batch_size=args.batch_size,
         num_train_epochs=args.epochs,
         learning_rate=args.lr,
-        logging_steps=10,
+        logging_strategy="steps",
+        logging_steps=eval_steps,
+        eval_strategy="steps",
+        eval_steps=eval_steps,
         save_strategy="epoch",
         report_to="none",
         fp16=device.type == "cuda",
         use_cpu=device.type == "cpu",
     )
 
-    trainer = Trainer(model=model, train_dataset=ds, args=train_args)
-    trainer.train()
+    trainer = Trainer(
+        model=model,
+        train_dataset=train_ds,
+        eval_dataset=eval_ds,
+        args=train_args,
+    )
+    train_result = trainer.train()
 
     model.save_pretrained(args.output)
     tokenizer.save_pretrained(args.output)
+
+    eval_losses = [
+        entry["eval_loss"]
+        for entry in trainer.state.log_history
+        if "eval_loss" in entry
+    ]
+    metrics_path = args.output / "training_metrics.json"
+    metrics = {
+        "train_runtime": train_result.metrics.get("train_runtime"),
+        "train_loss": train_result.metrics.get("train_loss"),
+        "final_eval_loss": eval_losses[-1] if eval_losses else None,
+        "log_history": trainer.state.log_history,
+    }
+    metrics_path.write_text(json.dumps(metrics, indent=2))
+
+    print(f"Final train loss: {metrics['train_loss']}")
+    print(f"Final eval loss: {metrics['final_eval_loss']}")
     print(f"Saved LoRA adapter to {args.output}")
+    print(f"Saved training metrics to {metrics_path}")
 
 
 if __name__ == "__main__":
