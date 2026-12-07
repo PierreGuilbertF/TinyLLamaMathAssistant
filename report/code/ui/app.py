@@ -20,39 +20,46 @@ def build_ui(engine: AssistantEngine) -> gr.Blocks:
 
     with gr.Blocks(title="TinyLlama Math Assistant") as demo:
         gr.Markdown("# TinyLlama Math Assistant")
-        gr.Markdown(
-            "Ask a math question with the base or fine-tuned TinyLlama, "
-            "optionally using the system prompt and/or RAG."
-        )
 
-        question = gr.Textbox(
-            label="Question",
-            placeholder="Enter your mathematical question…",
-            lines=4,
-        )
-        preprompt = gr.Textbox(
-            label="Preprompt (system prompt)",
-            value=default_prompt,
-            lines=8,
-            info="Editable. Used when “Use prompt” is checked.",
-        )
+        with gr.Row(equal_height=True):
+            # Thin left: options
+            with gr.Column(scale=1, min_width=160):
+                gr.Markdown("### Options")
+                model_choice = gr.Radio(
+                    choices=[
+                        ("Original", "base"),
+                        ("Fine-tuned", "finetuned"),
+                    ],
+                    value="base",
+                    label="Model",
+                )
+                use_prompt = gr.Checkbox(label="Use prompt", value=True)
+                use_rag = gr.Checkbox(label="Use RAG", value=False)
+                submit = gr.Button("Ask", variant="primary")
 
-        with gr.Row():
-            model_choice = gr.Radio(
-                choices=[
-                    ("TinyLlama original", "base"),
-                    ("TinyLlama fine-tuned", "finetuned"),
-                ],
-                value="base",
-                label="Model",
-            )
-            use_prompt = gr.Checkbox(label="Use prompt", value=True)
-            use_rag = gr.Checkbox(label="Use RAG", value=False)
+            # Center: prompt + question
+            with gr.Column(scale=4):
+                with gr.Row(equal_height=True):
+                    preprompt = gr.Textbox(
+                        label="Preprompt",
+                        value=default_prompt,
+                        lines=14,
+                        info="Editable. Used when “Use prompt” is checked.",
+                    )
+                    question = gr.Textbox(
+                        label="Question",
+                        placeholder="Enter your mathematical question…",
+                        lines=14,
+                    )
 
-        submit = gr.Button("Ask", variant="primary")
+            # Thin right: metrics
+            with gr.Column(scale=1, min_width=180):
+                gr.Markdown("### Metrics")
+                metrics = gr.Markdown(value=metrics_to_markdown(Metrics()))
+
+        # Bottom: answer
         answer = gr.Textbox(label="Answer", lines=12)
-        sources = gr.Textbox(label="Retrieved sources (RAG)", lines=4)
-        metrics = gr.Markdown(value=metrics_to_markdown(Metrics()))
+        sources = gr.Textbox(label="Retrieved sources (RAG)", lines=3)
 
         def on_ask(q, prompt_text, model, prompt_on, rag_on):
             ans, src, m = engine.answer(
