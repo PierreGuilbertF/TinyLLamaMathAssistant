@@ -93,16 +93,37 @@ def main():
     model.print_trainable_parameters()
 
     def preprocess(example):
-        text = (
+        # Loss is computed only on answer tokens (question / prompt masked with -100).
+        prompt = (
             f"### Instruction:\n{example['question']}\n"
-            f"### Response:\n{example['answer']}{tokenizer.eos_token}"
+            f"### Response:\n"
         )
-        enc = tokenizer(text, truncation=True, padding="max_length", max_length=args.max_length)
-        enc["labels"] = [
-            tok if mask == 1 else -100
-            for tok, mask in zip(enc["input_ids"], enc["attention_mask"])
+        answer = f"{example['answer']}{tokenizer.eos_token}"
+
+        prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        answer_ids = tokenizer(answer, add_special_tokens=False)["input_ids"]
+        input_ids = prompt_ids + answer_ids
+
+        if len(input_ids) > args.max_length:
+            input_ids = input_ids[: args.max_length]
+
+        attention_mask = [1] * len(input_ids)
+        pad_len = args.max_length - len(input_ids)
+        if pad_len > 0:
+            pad_id = tokenizer.pad_token_id
+            input_ids = input_ids + [pad_id] * pad_len
+            attention_mask = attention_mask + [0] * pad_len
+
+        prompt_len = min(len(prompt_ids), args.max_length)
+        labels = [
+            -100 if (i < prompt_len or attention_mask[i] == 0) else tok
+            for i, tok in enumerate(input_ids)
         ]
-        return enc
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels,
+        }
 
     train_ds = Dataset.from_list(train_rows).map(
         preprocess, remove_columns=["question", "answer"]
